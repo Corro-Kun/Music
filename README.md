@@ -1,0 +1,41 @@
+# Music DL
+
+Buscador y descargador de música de YouTube en MP3, con un click.
+
+## Uso con Docker (recomendado)
+
+1. Edita `.env` y pon tu carpeta de música en `MUSIC_PATH` (por defecto `/home/Corro-Kun/Music`, la misma que usa Navidrome) y el puerto en `APP_PORT`.
+2. Levanta el contenedor:
+
+```bash
+docker compose up -d --build
+```
+
+3. Abre <http://localhost:8081>, busca una canción o pega un enlace de YouTube y pulsa **Descargar**.
+
+Para usar otra carpeta sin editar el archivo:
+
+```bash
+MUSIC_PATH=/ruta/a/tu/musica docker compose up -d --build
+```
+
+Los MP3 quedan organizados como `Música/<canal o artista>/<título>.mp3`, con el artista, el álbum (igual al título de la canción) y la carátula incrustados. Al terminar, la web muestra la ruta y un enlace **Abrir MP3**.
+
+## Uso local (sin Docker)
+
+Necesitas Python 3.10+ y `ffmpeg` instalado.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python app.py
+```
+
+La app queda en <http://localhost:8000>. Por defecto guarda en `./music`; puedes cambiarlo con `MUSIC_DIR=/ruta/a/tu/musica python app.py`.
+
+## Notas
+
+- YouTube cambia seguido: si algo deja de funcionar, reconstruye la imagen con `docker compose build --pull --no-cache` para actualizar `yt-dlp`.
+- Para videos con restricción de edad puedes montar un `cookies.txt` y definir `COOKIES_FILE=/cookies/cookies.txt`.
+- No descargues contenido con derechos de autor sin permiso.

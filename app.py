@@ -1,0 +1,470 @@
+import os
+import re
+import threading
+from html import escape
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
+from yt_dlp import YoutubeDL
+
+MUSIC_DIR = Path(os.environ.get("MUSIC_DIR", "./music")).expanduser().resolve()
+MUSIC_DIR.mkdir(parents=True, exist_ok=True)
+
+MUSIC_DIR_LABEL = os.environ.get("MUSIC_DIR_LABEL", str(MUSIC_DIR))
+COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()
+
+VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com"}
+ACTIVE_STATES = {"queued", "downloading", "converting"}
+
+app = FastAPI(title="Music DL")
+
+# Permite abrir/descargar el MP3 desde el navegador si no encuentras la carpeta.
+app.mount("/files", StaticFiles(directory=MUSIC_DIR), name="files")
+
+# vid -> {state, status, progress, ...}
+status: dict[str, dict] = {}
+status_lock = threading.Lock()
+
+BASE_YDL_OPTS = {
+    "quiet": True,
+    "no_warnings": True,
+    "noprogress": True,
+    "noplaylist": True,
+    "retries": 3,
+    "fragment_retries": 3,
+    "socket_timeout": 30,
+    "windowsfilenames": True,
+    "continuedl": True,
+}
+if COOKIES_FILE and Path(COOKIES_FILE).is_file():
+    BASE_YDL_OPTS["cookiefile"] = COOKIES_FILE
+
+
+def _set_status(vid: str, **fields):
+    with status_lock:
+        status.setdefault(vid, {}).update(fields)
+
+
+def _human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def _format_duration(seconds) -> str:
+    try:
+        seconds = int(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if seconds <= 0:
+        return ""
+    hours, rem = divmod(seconds, 3600)
+    minutes, secs = divmod(rem, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def _video_id(value: str) -> str | None:
+    """Accept a bare video ID or any common YouTube URL."""
+    value = value.strip()
+    if VIDEO_ID_RE.fullmatch(value):
+        return value
+
+    try:
+        parsed = urlparse(value if "://" in value else f"https://{value}")
+    except ValueError:
+        return None
+
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    candidate = ""
+
+    if host == "youtu.be":
+        candidate = parsed.path.strip("/").split("/")[0]
+    elif host in YOUTUBE_HOSTS:
+        if parsed.path == "/watch":
+            candidate = parse_qs(parsed.query).get("v", [""])[0]
+        else:
+            match = re.match(r"^/(?:shorts|embed|live)/([A-Za-z0-9_-]{11})", parsed.path)
+            if match:
+                candidate = match.group(1)
+
+    return candidate if VIDEO_ID_RE.fullmatch(candidate) else None
+
+
+def _set_album(final_file: str, title: str):
+    """Usa el título de la canción como álbum, igual que el resto de la biblioteca."""
+    if not title:
+        return
+    try:
+        from mutagen.id3 import ID3, TALB
+
+        try:
+            tags = ID3(final_file)
+        except Exception:
+            tags = ID3()
+        tags.setall("TALB", [TALB(encoding=3, text=title)])
+        tags.save(final_file)
+    except Exception:
+        pass
+
+
+def _cleanup_thumbnail(final_file: str):
+    path = Path(final_file)
+    for ext in (".webp", ".jpg", ".jpeg", ".png"):
+        thumb = path.with_suffix(ext)
+        try:
+            if thumb != path and thumb.is_file():
+                thumb.unlink()
+        except OSError:
+            pass
+
+
+def _download_worker(vid: str):
+    _set_status(vid, state="downloading", status="Iniciando descarga…", progress=0.0)
+
+    def hook(data):
+        state = data.get("status")
+        if state == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
+            done = data.get("downloaded_bytes") or 0
+            percent = (done / total * 100) if total else None
+            speed = data.get("speed")
+            label = "Descargando…"
+            if percent is not None:
+                label = f"Descargando… {percent:.0f}%"
+            if speed:
+                label += f" · {_human_size(speed)}/s"
+            _set_status(
+                vid,
+                state="downloading",
+                status=label,
+                progress=round(percent, 1) if percent is not None else None,
+            )
+        elif state == "finished":
+            _set_status(vid, state="converting", status="Convirtiendo a MP3…", progress=100.0)
+
+    opts = {
+        **BASE_YDL_OPTS,
+        "format": "bestaudio/best",
+        "outtmpl": str(MUSIC_DIR / "%(artist,uploader)s" / "%(title)s.%(ext)s"),
+        "postprocessors": [
+            # JPG es la carátula más compatible con reproductores y Navidrome.
+            {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "0"},
+            {"key": "FFmpegMetadata"},
+            {"key": "EmbedThumbnail"},
+        ],
+        "writethumbnail": True,
+        "progress_hooks": [hook],
+    }
+
+    try:
+        with YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
+
+        requested = (info or {}).get("requested_downloads") or []
+        final_file = requested[0].get("filepath") if requested else None
+        title = (info or {}).get("title") or ""
+        relative = ""
+        if final_file:
+            _cleanup_thumbnail(final_file)
+            _set_album(final_file, title)
+            try:
+                relative = Path(final_file).relative_to(MUSIC_DIR).as_posix()
+            except ValueError:
+                relative = Path(final_file).name
+
+        _set_status(
+            vid,
+            state="done",
+            status="Listo ✅" if final_file else "Listo ✅ (ya estaba descargado)",
+            progress=100.0,
+            title=title or vid,
+            file=final_file or "",
+            relative=relative,
+            url=f"/files/{quote(relative)}" if relative else "",
+        )
+    except Exception as exc:  # noqa: BLE001 - show any yt-dlp/fmpeg failure to the user
+        message = " ".join(str(exc).split())
+        if len(message) > 400:
+            message = message[:400] + "…"
+        _set_status(vid, state="error", status=f"Error: {message}", error=message)
+
+
+@app.get("/api/search")
+def search(q: str = Query(..., min_length=1, max_length=300)):
+    query = q.strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="Escribe una canción o pega un enlace de YouTube")
+
+    vid = _video_id(query)
+    opts = {**BASE_YDL_OPTS, "extract_flat": True, "skip_download": True}
+
+    try:
+        with YoutubeDL(opts) as ydl:
+            if vid:
+                info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=False)
+                entries = [info] if info else []
+            else:
+                info = ydl.extract_info(f"ytsearch12:{query}", download=False)
+                entries = (info or {}).get("entries") or []
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"No se pudo buscar: {exc}") from exc
+
+    results = []
+    for entry in entries:
+        if not entry or not entry.get("id"):
+            continue
+        if entry.get("live_status") in {"is_live", "is_upcoming"}:
+            continue
+        results.append(
+            {
+                "id": entry["id"],
+                "title": entry.get("title") or "Sin título",
+                "channel": entry.get("channel") or entry.get("uploader") or "",
+                "duration": _format_duration(entry.get("duration")),
+                "thumb": f"https://i.ytimg.com/vi/{entry['id']}/mqdefault.jpg",
+            }
+        )
+    return results
+
+
+@app.post("/api/download/{vid}")
+def start(vid: str):
+    if not VIDEO_ID_RE.fullmatch(vid):
+        raise HTTPException(status_code=400, detail="ID de video inválido")
+
+    with status_lock:
+        current = status.get(vid)
+        if current and current.get("state") in ACTIVE_STATES:
+            return {"ok": True, "already": True}
+        status[vid] = {"state": "queued", "status": "En cola…", "progress": 0.0}
+
+    threading.Thread(target=_download_worker, args=(vid,), daemon=True).start()
+    return {"ok": True, "already": False}
+
+
+@app.get("/api/status/{vid}")
+def get_status(vid: str):
+    with status_lock:
+        return dict(status.get(vid, {"state": "unknown", "status": ""}))
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    page = """<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Music DL</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;max-width:760px;margin:0 auto;padding:2rem 1rem 4rem;background:#0f1115;color:#e8eaf0}
+  h1{font-size:1.5rem;margin:0 0 1.2rem}
+  .search{display:flex;gap:.6rem}
+  input{flex:1;min-width:0;padding:.75rem .9rem;border-radius:10px;border:1px solid #2a2f3a;background:#171a21;color:#e8eaf0;font-size:1rem}
+  input:focus{outline:2px solid #3b82f6;outline-offset:1px}
+  button{padding:.7rem 1rem;border-radius:10px;border:0;background:#2563eb;color:#fff;font-weight:600;font-size:.95rem;cursor:pointer;white-space:nowrap}
+  button:hover:not(:disabled){background:#3b82f6}
+  button:disabled{opacity:.65;cursor:default}
+  .hint{margin:.6rem 0 1.6rem;color:#8b93a7;font-size:.85rem}
+  .row{display:flex;gap:.9rem;align-items:center;padding:.7rem;border:1px solid #222735;border-radius:12px;margin:.7rem 0;background:#141821}
+  .row img{width:128px;height:72px;object-fit:cover;border-radius:8px;background:#222735;flex:none}
+  .meta{flex:1;min-width:0}
+  .title{font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+  .sub{color:#8b93a7;font-size:.85rem;margin-top:.25rem}
+  .status{font-size:.85rem;margin-top:.35rem;color:#8b93a7;overflow-wrap:anywhere}
+  .status.working{color:#93c5fd}
+  .status.ok{color:#4ade80}
+  .status.error{color:#f87171}
+  .status a{color:#93c5fd;margin-left:.45rem}
+  .msg{color:#f87171;margin-top:1rem}
+  @media (max-width:560px){
+    .row img{width:96px;height:54px}
+    button{padding:.65rem .8rem}
+  }
+</style>
+</head>
+<body>
+<h1>🎵 Buscar y descargar</h1>
+<div class="search">
+  <input id="q" placeholder="Canción, artista o enlace de YouTube" autocomplete="off" autofocus>
+  <button id="searchBtn">Buscar</button>
+</div>
+<div class="hint">Escribe y pulsa Enter, o pega el enlace de un video. Los MP3 se guardan en <b>__MUSIC_LABEL__</b>.</div>
+<div id="results"></div>
+<script>
+const input = document.getElementById('q');
+const searchBtn = document.getElementById('searchBtn');
+const resultsEl = document.getElementById('results');
+
+function youtubeId(value) {
+  const s = value.trim();
+  if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
+  let u;
+  try { u = new URL(s.includes('://') ? s : 'https://' + s); } catch { return null; }
+  const host = u.hostname.toLowerCase().replace(/^www\\./, '');
+  if (host === 'youtu.be') {
+    const id = (u.pathname.split('/')[1] || '');
+    return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+  }
+  if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
+    if (u.pathname === '/watch') {
+      const id = u.searchParams.get('v') || '';
+      return /^[A-Za-z0-9_-]{11}$/.test(id) ? id : null;
+    }
+    const m = u.pathname.match(/^\\/(shorts|embed|live)\\/([A-Za-z0-9_-]{11})/);
+    return m ? m[2] : null;
+  }
+  return null;
+}
+
+function showMessage(text) {
+  resultsEl.replaceChildren();
+  const p = document.createElement('p');
+  p.className = 'msg';
+  p.textContent = text;
+  resultsEl.append(p);
+}
+
+function render(list) {
+  resultsEl.replaceChildren();
+  if (!list.length) {
+    showMessage('No se encontraron resultados.');
+    return;
+  }
+  for (const v of list) {
+    const row = document.createElement('div');
+    row.className = 'row';
+
+    const img = document.createElement('img');
+    img.src = v.thumb;
+    img.alt = '';
+    img.loading = 'lazy';
+
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const title = document.createElement('div');
+    title.className = 'title';
+    title.textContent = v.title;
+    const sub = document.createElement('div');
+    sub.className = 'sub';
+    sub.textContent = [v.channel, v.duration].filter(Boolean).join(' · ');
+    const st = document.createElement('div');
+    st.className = 'status';
+    st.id = 's-' + v.id;
+    meta.append(title, sub, st);
+
+    const btn = document.createElement('button');
+    btn.textContent = 'Descargar';
+    btn.addEventListener('click', () => download(v.id, btn, st));
+
+    row.append(img, meta, btn);
+    resultsEl.append(row);
+  }
+}
+
+async function search() {
+  const q = input.value.trim();
+  if (!q) return;
+  searchBtn.disabled = true;
+  resultsEl.replaceChildren();
+  const loading = document.createElement('div');
+  loading.className = 'hint';
+  loading.textContent = 'Buscando…';
+  resultsEl.append(loading);
+  try {
+    const res = await fetch('/api/search?q=' + encodeURIComponent(q));
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || ('HTTP ' + res.status));
+    }
+    render(await res.json());
+  } catch (err) {
+    showMessage('No se pudo buscar: ' + err.message);
+  } finally {
+    searchBtn.disabled = false;
+  }
+}
+
+async function download(id, btn, st) {
+  btn.disabled = true;
+  btn.textContent = 'Descargando…';
+  st.className = 'status working';
+  st.textContent = 'Iniciando…';
+  try {
+    const res = await fetch('/api/download/' + encodeURIComponent(id), { method: 'POST' });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      throw new Error(body.detail || ('HTTP ' + res.status));
+    }
+    poll(id, btn, st);
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = 'Reintentar';
+    st.className = 'status error';
+    st.textContent = err.message;
+  }
+}
+
+async function poll(id, btn, st) {
+  try {
+    const res = await fetch('/api/status/' + encodeURIComponent(id));
+    const s = await res.json();
+    if (s.state === 'done') {
+      st.className = 'status ok';
+      st.replaceChildren();
+      const line = document.createElement('span');
+      line.textContent = s.relative ? ('Guardado en: ' + s.relative) : (s.status || 'Listo');
+      st.append(line);
+      if (s.url) {
+        const link = document.createElement('a');
+        link.href = s.url;
+        link.target = '_blank';
+        link.rel = 'noopener';
+        link.textContent = 'Abrir MP3';
+        st.append(link);
+      }
+      btn.textContent = 'Descargado ✅';
+      btn.disabled = true;
+      return;
+    }
+    if (s.state === 'error') {
+      st.className = 'status error';
+      st.textContent = s.status || 'Error al descargar';
+      btn.disabled = false;
+      btn.textContent = 'Reintentar';
+      return;
+    }
+    st.className = 'status working';
+    st.textContent = s.status || 'Descargando…';
+    if (s.progress != null && s.state === 'downloading') {
+      btn.textContent = Math.round(s.progress) + '%';
+    } else {
+      btn.textContent = 'Descargando…';
+    }
+    setTimeout(() => poll(id, btn, st), 1000);
+  } catch {
+    setTimeout(() => poll(id, btn, st), 2000);
+  }
+}
+
+searchBtn.addEventListener('click', search);
+input.addEventListener('keydown', (e) => { if (e.key === 'Enter') search(); });
+</script>
+</body>
+</html>"""
+    return page.replace("__MUSIC_LABEL__", escape(MUSIC_DIR_LABEL))
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", "8000")))
