@@ -305,6 +305,23 @@ const input = document.getElementById('q');
 const searchBtn = document.getElementById('searchBtn');
 const resultsEl = document.getElementById('results');
 
+// Funciona tanto en la raíz del dominio como en una subcarpeta (ej: /music/).
+function pageBase() {
+  return location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
+}
+function api(path) {
+  return new URL(path.replace(/^\\//, ''), location.origin + pageBase()).toString();
+}
+async function readJson(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    throw new Error('El servidor devolvió HTML en vez de JSON. Revisa que el proxy envíe /api/ a la app.');
+  }
+}
+
 function youtubeId(value) {
   const s = value.trim();
   if (/^[A-Za-z0-9_-]{11}$/.test(s)) return s;
@@ -381,12 +398,10 @@ async function search() {
   loading.textContent = 'Buscando…';
   resultsEl.append(loading);
   try {
-    const res = await fetch('/api/search?q=' + encodeURIComponent(q));
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.detail || ('HTTP ' + res.status));
-    }
-    render(await res.json());
+    const res = await fetch(api('api/search?q=' + encodeURIComponent(q)));
+    const body = await readJson(res);
+    if (!res.ok) throw new Error(body.detail || ('HTTP ' + res.status));
+    render(body);
   } catch (err) {
     showMessage('No se pudo buscar: ' + err.message);
   } finally {
@@ -400,11 +415,9 @@ async function download(id, btn, st) {
   st.className = 'status working';
   st.textContent = 'Iniciando…';
   try {
-    const res = await fetch('/api/download/' + encodeURIComponent(id), { method: 'POST' });
-    if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
-      throw new Error(body.detail || ('HTTP ' + res.status));
-    }
+    const res = await fetch(api('api/download/' + encodeURIComponent(id)), { method: 'POST' });
+    const body = await readJson(res);
+    if (!res.ok) throw new Error(body.detail || ('HTTP ' + res.status));
     poll(id, btn, st);
   } catch (err) {
     btn.disabled = false;
@@ -414,10 +427,11 @@ async function download(id, btn, st) {
   }
 }
 
-async function poll(id, btn, st) {
+async function poll(id, btn, st, failures = 0) {
   try {
-    const res = await fetch('/api/status/' + encodeURIComponent(id));
-    const s = await res.json();
+    const res = await fetch(api('api/status/' + encodeURIComponent(id)));
+    const s = await readJson(res);
+    if (!res.ok) throw new Error(s.detail || ('HTTP ' + res.status));
     if (s.state === 'done') {
       st.className = 'status ok';
       st.replaceChildren();
@@ -426,7 +440,7 @@ async function poll(id, btn, st) {
       st.append(line);
       if (s.url) {
         const link = document.createElement('a');
-        link.href = s.url;
+        link.href = api(s.url);
         link.target = '_blank';
         link.rel = 'noopener';
         link.textContent = 'Abrir MP3';
@@ -451,8 +465,15 @@ async function poll(id, btn, st) {
       btn.textContent = 'Descargando…';
     }
     setTimeout(() => poll(id, btn, st), 1000);
-  } catch {
-    setTimeout(() => poll(id, btn, st), 2000);
+  } catch (err) {
+    if (failures >= 3) {
+      st.className = 'status error';
+      st.textContent = err.message || 'No se pudo consultar el estado';
+      btn.disabled = false;
+      btn.textContent = 'Reintentar';
+      return;
+    }
+    setTimeout(() => poll(id, btn, st, failures + 1), 2000);
   }
 }
 

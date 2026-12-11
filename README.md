@@ -34,6 +34,29 @@ python app.py
 
 La app queda en <http://localhost:8000>. Por defecto guarda en `./music`; puedes cambiarlo con `MUSIC_DIR=/ruta/a/tu/musica python app.py`.
 
+## Publicarlo en un dominio
+
+La app debe recibir **todas** las rutas, no solo `/`. Si `/` funciona pero `/api/search` devuelve HTML, el proxy no está enviando `/api/` al contenedor.
+
+Comprueba desde el servidor:
+
+```bash
+curl -i "https://tudominio.com/api/search?q=musica"
+```
+
+Debe responder `Content-Type: application/json` y una lista `[...]`. Si responde `text/html`, revisa el proxy.
+
+Ejemplo de Nginx en `nginx.conf.example` (raíz y subcarpeta). Lo importante:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8081;
+    proxy_read_timeout 300s;
+}
+```
+
+No uses `location = /` (solo coincide con la raíz) ni un `try_files ... /index.html` que capture `/api/` antes de llegar a la app.
+
 ## Notas
 
 - YouTube cambia seguido: si algo deja de funcionar, reconstruye la imagen con `docker compose build --pull --no-cache` para actualizar `yt-dlp`.
