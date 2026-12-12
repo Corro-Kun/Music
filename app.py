@@ -13,6 +13,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from yt_dlp import YoutubeDL
+from yt_dlp.version import __version__ as YTDLP_VERSION
 
 MUSIC_DIR = Path(os.environ.get("MUSIC_DIR", "./music")).expanduser().resolve()
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
@@ -177,6 +178,12 @@ BOT_MARKERS = (
 
 def _friendly_error(message: str) -> str:
     lower = message.lower()
+    if "downloaded file is empty" in lower:
+        return (
+            "YouTube devolvió un archivo vacío porque el cliente elegido usa "
+            "SABR. Define YTDLP_PLAYER_CLIENTS=default,-web_embedded, "
+            "actualiza yt-dlp y vuelve a intentarlo."
+        )
     if any(marker in lower for marker in BOT_MARKERS):
         return (
             "YouTube bloqueó la IP del servidor con su verificación anti-bot. "
@@ -420,6 +427,7 @@ def health():
         "pot_provider": bool(POT_PROVIDER_URL),
         "pot_reachable": _pot_reachable(),
         "player_clients": YTDLP_PLAYER_CLIENTS or "default",
+        "yt_dlp_version": YTDLP_VERSION,
         "music_dir": str(MUSIC_DIR),
     }
 

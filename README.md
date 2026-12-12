@@ -4,7 +4,9 @@ Buscador y descargador de música de YouTube en MP3, con un click.
 
 ## Uso con Docker (recomendado)
 
-1. Edita `.env` y pon tu carpeta de música en `MUSIC_PATH` (por defecto `/home/Corro-Kun/Music`, la misma que usa Navidrome) y el puerto en `APP_PORT`.
+1. Copia `.env.example` a `.env` y pon tu carpeta de música en `MUSIC_PATH`
+   (por defecto `/home/Corro-Kun/Music`, la misma que usa Navidrome) y el puerto
+   en `APP_PORT`. `.env` no se sube a Git.
 2. Levanta el contenedor:
 
 ```bash
@@ -71,13 +73,17 @@ Verifica que está activo:
 curl -s https://tudominio.com/api/health
 ```
 
-Debe mostrar `"pot_provider": true` y `"pot_reachable": true`.
+Debe mostrar `"pot_provider": true` y `"pot_reachable": true`. El health también
+incluye `"yt_dlp_version"` para comprobar que la imagen está actualizada.
 
-El compose usa por defecto los clientes `mweb,tv,web_safari`, que suelen ser
-menos propensos al bloqueo. Si quieres probar otro orden:
+El compose usa por defecto `default,-web_embedded`, que mantiene la lista
+oficial de yt-dlp y quita el cliente que ahora devuelve SABR/vacío. No fijes
+`mweb,tv,web_safari`: `mweb` y `web_safari` pueden no devolver audio.
+
+Si quieres probar otro orden:
 
 ```env
-YTDLP_PLAYER_CLIENTS=default,tv
+YTDLP_PLAYER_CLIENTS=default,-web_embedded
 ```
 
 Recrea con `docker compose up -d --force-recreate`. El health mostrará el valor
@@ -116,6 +122,35 @@ location / {
 ```
 
 No uses `location = /` (solo coincide con la raíz) ni un `try_files ... /index.html` que capture `/api/` antes de llegar a la app.
+
+## Desplegar por Git
+
+`.env` y `cookies/cookies.txt` están en `.gitignore`: **no se suben**. En el
+servidor, crea una sola vez el `.env` a partir del ejemplo y copia las cookies
+aparte:
+
+```bash
+cp .env.example .env
+nano .env   # ajusta MUSIC_PATH, APP_PORT, PUID/PGID
+mkdir -p cookies
+# sube cookies.txt con scp al servidor:
+# scp cookies.txt usuario@servidor:/ruta/music-stack/cookies/cookies.txt
+chmod 600 cookies/cookies.txt
+```
+
+Cada despliegue:
+
+```bash
+git pull
+docker compose up -d --build --force-recreate
+```
+
+Comprueba que las cookies no están versionadas antes de hacer commit:
+
+```bash
+git status --short
+git check-ignore -v .env cookies/cookies.txt
+```
 
 ## Notas
 

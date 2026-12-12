@@ -17,8 +17,9 @@ services:
       - PROXY_URL=${PROXY_URL:-}
       # Proveedor de PO tokens (servicio bgutil-provider de abajo).
       - POT_PROVIDER_URL=${POT_PROVIDER_URL:-http://bgutil-provider:4416}
-      # Clientes alternativos si el bloqueo persiste (ej. mweb,tv,web_safari).
-      - YTDLP_PLAYER_CLIENTS=${YTDLP_PLAYER_CLIENTS:-mweb,tv,web_safari}
+      # Clientes de YouTube: mantener el set oficial y quitar web_embedded,
+      # que ahora suele devolver SABR/vacío. No fijar mweb/tv/web_safari.
+      - YTDLP_PLAYER_CLIENTS=${YTDLP_PLAYER_CLIENTS:-default,-web_embedded}
       - HOME=/tmp
       - XDG_CACHE_HOME=/tmp/.cache
     depends_on:
