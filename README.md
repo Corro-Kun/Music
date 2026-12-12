@@ -34,6 +34,42 @@ python app.py
 
 La app queda en <http://localhost:8000>. Por defecto guarda en `./music`; puedes cambiarlo con `MUSIC_DIR=/ruta/a/tu/musica python app.py`.
 
+## YouTube pide iniciar sesión o dice "not a bot"
+
+Ocurre cuando la app corre en un VPS/servidor (AWS, CloudFront, etc.): YouTube
+bloquea las IP de datacenter. En local normalmente no pasa.
+
+### Solución 1: cookies (recomendada)
+
+1. Inicia sesión en YouTube y exporta las cookies de `youtube.com` en formato
+   Netscape con una extensión como "Get cookies.txt LOCALLY".
+2. Guarda el archivo en `cookies/cookies.txt` (junto a `docker-compose.yml`).
+3. Recrea el contenedor:
+
+```bash
+docker compose up -d --force-recreate
+```
+
+4. Verifica:
+
+```bash
+curl -s https://tudominio.com/api/health
+```
+
+Debe aparecer `"cookies_loaded": true`. Si sigue fallando, vuelve a exportar las
+cookies: suelen caducar.
+
+### Solución 2: proxy residencial
+
+Si las cookies no bastan (IP muy marcada), define un proxy residencial/móvil en
+`.env`:
+
+```env
+PROXY_URL=http://usuario:password@host:puerto
+```
+
+También sirve `socks5://...`. Luego recrea el contenedor.
+
 ## Publicarlo en un dominio
 
 La app debe recibir **todas** las rutas, no solo `/`. Si `/` funciona pero `/api/search` devuelve HTML, el proxy no está enviando `/api/` al contenedor.

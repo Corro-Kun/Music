@@ -1,5 +1,7 @@
 import os
 import re
+import shutil
+import tempfile
 import threading
 from html import escape
 from pathlib import Path
@@ -15,6 +17,7 @@ MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
 MUSIC_DIR_LABEL = os.environ.get("MUSIC_DIR_LABEL", str(MUSIC_DIR))
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()
+PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com"}
@@ -24,6 +27,15 @@ app = FastAPI(title="Music DL")
 
 # Permite abrir/descargar el MP3 desde el navegador si no encuentras la carpeta.
 app.mount("/files", StaticFiles(directory=MUSIC_DIR), name="files")
+
+
+@app.middleware("http")
+async def no_cache(request, call_next):
+    """Evita que CloudFront/nginx cacheen la API y el HTML viejo."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 # vid -> {state, status, progress, ...}
 status: dict[str, dict] = {}
@@ -40,8 +52,79 @@ BASE_YDL_OPTS = {
     "windowsfilenames": True,
     "continuedl": True,
 }
-if COOKIES_FILE and Path(COOKIES_FILE).is_file():
-    BASE_YDL_OPTS["cookiefile"] = COOKIES_FILE
+COOKIE_COPY = Path(tempfile.gettempdir()) / f"musicdl-cookies-{os.getuid()}.txt"
+
+
+def _find_cookie_file() -> Path | None:
+    candidates = []
+    if COOKIES_FILE:
+        candidates.append(COOKIES_FILE)
+    candidates += ["/cookies/cookies.txt", str(Path(__file__).with_name("cookies.txt"))]
+    for candidate in candidates:
+        path = Path(candidate).expanduser()
+        try:
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _cookie_names(path: Path | None) -> set[str]:
+    names = set()
+    if not path:
+        return names
+    try:
+        for raw in path.read_text(errors="replace").splitlines():
+            if not raw or (raw.startswith("#") and not raw.startswith("#HttpOnly_")):
+                continue
+            parts = raw.split("\t")
+            if len(parts) >= 7:
+                names.add(parts[5])
+    except OSError:
+        pass
+    return names
+
+
+def _runtime_opts() -> dict:
+    """Cookies/proxy se comprueban en cada petición para detectar archivos nuevos."""
+    opts = {}
+    path = _find_cookie_file()
+    if path:
+        # yt-dlp reescribe el cookiefile al terminar: usar una copia para
+        # no borrar cookies de login del archivo original.
+        try:
+            shutil.copyfile(path, COOKIE_COPY)
+            COOKIE_COPY.chmod(0o600)
+            opts["cookiefile"] = str(COOKIE_COPY)
+        except OSError:
+            opts["cookiefile"] = str(path)
+    if PROXY_URL:
+        opts["proxy"] = PROXY_URL
+    return opts
+
+
+BOT_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "confirm you're not a bot",
+    "confirm you’re not a bot",
+    "use --cookies",
+)
+
+
+def _friendly_error(message: str) -> str:
+    lower = message.lower()
+    if any(marker in lower for marker in BOT_MARKERS):
+        return (
+            "YouTube bloqueó la IP del servidor con su verificación anti-bot. "
+            "Configura COOKIES_FILE con un cookies.txt exportado de YouTube "
+            "o define PROXY_URL con un proxy residencial. "
+            "Si ya tenías cookies, vuelve a exportarlas porque pueden estar vencidas."
+        )
+    if "cookiefile" in lower and ("does not exist" in lower or "no such file" in lower):
+        return "El archivo de cookies no existe. Revisa COOKIES_FILE y el volumen /cookies."
+    return message
 
 
 def _set_status(vid: str, **fields):
@@ -150,6 +233,7 @@ def _download_worker(vid: str):
 
     opts = {
         **BASE_YDL_OPTS,
+        **_runtime_opts(),
         "format": "bestaudio/best",
         "outtmpl": str(MUSIC_DIR / "%(artist,uploader)s" / "%(title)s.%(ext)s"),
         "postprocessors": [
@@ -190,10 +274,11 @@ def _download_worker(vid: str):
             url=f"/files/{quote(relative)}" if relative else "",
         )
     except Exception as exc:  # noqa: BLE001 - show any yt-dlp/fmpeg failure to the user
-        message = " ".join(str(exc).split())
-        if len(message) > 400:
-            message = message[:400] + "…"
-        _set_status(vid, state="error", status=f"Error: {message}", error=message)
+        message = re.sub(r"^ERROR:\s*", "", " ".join(str(exc).split()), flags=re.I)
+        friendly = _friendly_error(message)
+        if len(friendly) > 400:
+            friendly = friendly[:400] + "…"
+        _set_status(vid, state="error", status=f"Error: {friendly}", error=message)
 
 
 @app.get("/api/search")
@@ -203,7 +288,7 @@ def search(q: str = Query(..., min_length=1, max_length=300)):
         raise HTTPException(status_code=400, detail="Escribe una canción o pega un enlace de YouTube")
 
     vid = _video_id(query)
-    opts = {**BASE_YDL_OPTS, "extract_flat": True, "skip_download": True}
+    opts = {**BASE_YDL_OPTS, **_runtime_opts(), "extract_flat": True, "skip_download": True}
 
     try:
         with YoutubeDL(opts) as ydl:
@@ -214,7 +299,8 @@ def search(q: str = Query(..., min_length=1, max_length=300)):
                 info = ydl.extract_info(f"ytsearch12:{query}", download=False)
                 entries = (info or {}).get("entries") or []
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=502, detail=f"No se pudo buscar: {exc}") from exc
+        message = re.sub(r"^ERROR:\s*", "", " ".join(str(exc).split()), flags=re.I)
+        raise HTTPException(status_code=502, detail=f"No se pudo buscar: {_friendly_error(message)}") from exc
 
     results = []
     for entry in entries:
@@ -253,6 +339,20 @@ def start(vid: str):
 def get_status(vid: str):
     with status_lock:
         return dict(status.get(vid, {"state": "unknown", "status": ""}))
+
+
+@app.get("/api/health")
+def health():
+    runtime = _runtime_opts()
+    names = _cookie_names(_find_cookie_file())
+    return {
+        "ok": True,
+        "cookies_configured": bool(COOKIES_FILE),
+        "cookies_loaded": "cookiefile" in runtime,
+        "cookies_auth": {"SID", "SAPISID", "LOGIN_INFO"}.issubset(names),
+        "proxy": bool(runtime.get("proxy")),
+        "music_dir": str(MUSIC_DIR),
+    }
 
 
 @app.get("/", response_class=HTMLResponse)
