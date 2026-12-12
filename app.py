@@ -1,8 +1,10 @@
+import json
 import os
 import re
 import shutil
 import tempfile
 import threading
+import urllib.request
 from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
@@ -18,6 +20,10 @@ MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 MUSIC_DIR_LABEL = os.environ.get("MUSIC_DIR_LABEL", str(MUSIC_DIR))
 COOKIES_FILE = os.environ.get("COOKIES_FILE", "").strip()
 PROXY_URL = os.environ.get("PROXY_URL", "").strip()
+# Proveedor de PO tokens (bgutil) para IPs de datacenter.
+POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "").strip()
+# Clientes de YouTube a probar, separados por coma (ej. "mweb,tv,web_safari").
+YTDLP_PLAYER_CLIENTS = os.environ.get("YTDLP_PLAYER_CLIENTS", "").strip()
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com"}
@@ -52,7 +58,7 @@ BASE_YDL_OPTS = {
     "windowsfilenames": True,
     "continuedl": True,
 }
-COOKIE_COPY = Path(tempfile.gettempdir()) / f"musicdl-cookies-{os.getuid()}.txt"
+COOKIE_COPY_PREFIX = "musicdl-cookies-"
 
 
 def _find_cookie_file() -> Path | None:
@@ -86,22 +92,78 @@ def _cookie_names(path: Path | None) -> set[str]:
     return names
 
 
-def _runtime_opts() -> dict:
+def _extractor_args() -> dict:
+    args: dict[str, dict[str, list[str]]] = {}
+    clients = [c.strip() for c in YTDLP_PLAYER_CLIENTS.split(",") if c.strip()]
+    if clients:
+        args.setdefault("youtube", {})["player_client"] = clients
+    if POT_PROVIDER_URL:
+        # El plugin bgutil-ytdlp-pot-provider consulta este servidor HTTP.
+        args.setdefault("youtubepot-bgutilhttp", {})["base_url"] = [POT_PROVIDER_URL]
+    return args
+
+
+def _pot_reachable() -> bool | None:
+    """Comprueba el /ping del proveedor; None si no está configurado."""
+    if not POT_PROVIDER_URL:
+        return None
+    try:
+        with urllib.request.urlopen(f"{POT_PROVIDER_URL.rstrip('/')}/ping", timeout=2) as resp:
+            return resp.status == 200 and bool(json.load(resp))
+    except Exception:  # noqa: BLE001 - el health no debe fallar por el proveedor
+        return False
+
+
+def _runtime_opts(copy_cookies: bool = True) -> dict:
     """Cookies/proxy se comprueban en cada petición para detectar archivos nuevos."""
     opts = {}
     path = _find_cookie_file()
     if path:
-        # yt-dlp reescribe el cookiefile al terminar: usar una copia para
-        # no borrar cookies de login del archivo original.
-        try:
-            shutil.copyfile(path, COOKIE_COPY)
-            COOKIE_COPY.chmod(0o600)
-            opts["cookiefile"] = str(COOKIE_COPY)
-        except OSError:
+        if not copy_cookies:
             opts["cookiefile"] = str(path)
+        else:
+            # yt-dlp reescribe el cookiefile al terminar: usar una copia única
+            # por operación para no borrar cookies del original ni pisar otra
+            # descarga en curso.
+            copy_path = None
+            try:
+                fd, name = tempfile.mkstemp(
+                    prefix=COOKIE_COPY_PREFIX, suffix=".txt", dir=tempfile.gettempdir()
+                )
+                os.close(fd)
+                copy_path = Path(name)
+                shutil.copyfile(path, copy_path)
+                copy_path.chmod(0o600)
+                opts["cookiefile"] = str(copy_path)
+            except OSError:
+                if copy_path:
+                    try:
+                        copy_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                opts["cookiefile"] = str(path)
     if PROXY_URL:
         opts["proxy"] = PROXY_URL
+    extractor_args = _extractor_args()
+    if extractor_args:
+        opts["extractor_args"] = extractor_args
     return opts
+
+
+def _discard_cookie_copy(opts: dict) -> None:
+    """Borra la copia temporal creada por _runtime_opts, nunca el original."""
+    raw = opts.get("cookiefile")
+    if not raw:
+        return
+    path = Path(raw)
+    if path.parent != Path(tempfile.gettempdir()) or not path.name.startswith(
+        COOKIE_COPY_PREFIX
+    ):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 BOT_MARKERS = (
@@ -118,9 +180,9 @@ def _friendly_error(message: str) -> str:
     if any(marker in lower for marker in BOT_MARKERS):
         return (
             "YouTube bloqueó la IP del servidor con su verificación anti-bot. "
-            "Configura COOKIES_FILE con un cookies.txt exportado de YouTube "
-            "o define PROXY_URL con un proxy residencial. "
-            "Si ya tenías cookies, vuelve a exportarlas porque pueden estar vencidas."
+            "Revisa /api/health: si cookies_auth y pot_reachable son true, "
+            "la IP está marcada y necesitas PROXY_URL con un proxy "
+            "residencial/móvil; recrea el contenedor después de configurarlo."
         )
     if "cookiefile" in lower and ("does not exist" in lower or "no such file" in lower):
         return "El archivo de cookies no existe. Revisa COOKIES_FILE y el volumen /cookies."
@@ -279,6 +341,8 @@ def _download_worker(vid: str):
         if len(friendly) > 400:
             friendly = friendly[:400] + "…"
         _set_status(vid, state="error", status=f"Error: {friendly}", error=message)
+    finally:
+        _discard_cookie_copy(opts)
 
 
 @app.get("/api/search")
@@ -301,6 +365,8 @@ def search(q: str = Query(..., min_length=1, max_length=300)):
     except Exception as exc:  # noqa: BLE001
         message = re.sub(r"^ERROR:\s*", "", " ".join(str(exc).split()), flags=re.I)
         raise HTTPException(status_code=502, detail=f"No se pudo buscar: {_friendly_error(message)}") from exc
+    finally:
+        _discard_cookie_copy(opts)
 
     results = []
     for entry in entries:
@@ -343,7 +409,7 @@ def get_status(vid: str):
 
 @app.get("/api/health")
 def health():
-    runtime = _runtime_opts()
+    runtime = _runtime_opts(copy_cookies=False)
     names = _cookie_names(_find_cookie_file())
     return {
         "ok": True,
@@ -351,6 +417,9 @@ def health():
         "cookies_loaded": "cookiefile" in runtime,
         "cookies_auth": {"SID", "SAPISID", "LOGIN_INFO"}.issubset(names),
         "proxy": bool(runtime.get("proxy")),
+        "pot_provider": bool(POT_PROVIDER_URL),
+        "pot_reachable": _pot_reachable(),
+        "player_clients": YTDLP_PLAYER_CLIENTS or "default",
         "music_dir": str(MUSIC_DIR),
     }
 

@@ -8,8 +8,11 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# yt-dlp[default,deno] installs the JS runtime/challenge solver YouTube now needs.
-RUN pip install --no-cache-dir -U "yt-dlp[default,deno]" fastapi "uvicorn[standard]"
+# yt-dlp[default,deno] instala el runtime JS que YouTube necesita.
+# bgutil-ytdlp-pot-provider genera los PO tokens que evitan el bloqueo por IP.
+RUN pip install --no-cache-dir -U "yt-dlp[default,deno]" \
+    bgutil-ytdlp-pot-provider \
+    fastapi "uvicorn[standard]"
 
 WORKDIR /app
 COPY app.py .

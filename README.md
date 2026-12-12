@@ -56,13 +56,37 @@ docker compose up -d --force-recreate
 curl -s https://tudominio.com/api/health
 ```
 
-Debe aparecer `"cookies_loaded": true`. Si sigue fallando, vuelve a exportar las
-cookies: suelen caducar.
+Debe aparecer `"cookies_loaded": true` y `"cookies_auth": true`. Si sigue
+fallando, vuelve a exportar las cookies: suelen caducar.
 
-### Solución 2: proxy residencial
+### Solución 2: proveedor de PO tokens (incluido)
 
-Si las cookies no bastan (IP muy marcada), define un proxy residencial/móvil en
-`.env`:
+YouTube también exige un **PO token** en las IP de datacenter. El
+`docker-compose.yml` ya levanta `bgutil-provider`, que genera esos tokens, y la
+app lo usa automáticamente en `http://bgutil-provider:4416`.
+
+Verifica que está activo:
+
+```bash
+curl -s https://tudominio.com/api/health
+```
+
+Debe mostrar `"pot_provider": true` y `"pot_reachable": true`.
+
+El compose usa por defecto los clientes `mweb,tv,web_safari`, que suelen ser
+menos propensos al bloqueo. Si quieres probar otro orden:
+
+```env
+YTDLP_PLAYER_CLIENTS=default,tv
+```
+
+Recrea con `docker compose up -d --force-recreate`. El health mostrará el valor
+en `"player_clients"`.
+
+### Solución 3: proxy residencial
+
+Si las cookies y los PO tokens no bastan (IP muy marcada), define un proxy
+residencial/móvil en `.env`:
 
 ```env
 PROXY_URL=http://usuario:password@host:puerto

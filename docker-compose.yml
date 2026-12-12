@@ -15,8 +15,20 @@ services:
       - MUSIC_DIR_LABEL=${MUSIC_PATH:-./music}
       - COOKIES_FILE=${COOKIES_FILE:-/cookies/cookies.txt}
       - PROXY_URL=${PROXY_URL:-}
+      # Proveedor de PO tokens (servicio bgutil-provider de abajo).
+      - POT_PROVIDER_URL=${POT_PROVIDER_URL:-http://bgutil-provider:4416}
+      # Clientes alternativos si el bloqueo persiste (ej. mweb,tv,web_safari).
+      - YTDLP_PLAYER_CLIENTS=${YTDLP_PLAYER_CLIENTS:-mweb,tv,web_safari}
       - HOME=/tmp
       - XDG_CACHE_HOME=/tmp/.cache
-      # Opcional: cookies para videos con restricción de edad
-      # - COOKIES_FILE=/cookies/cookies.txt
+    depends_on:
+      - bgutil-provider
+    restart: unless-stopped
+
+  # Genera PO tokens para YouTube. No expone puertos: solo es accesible
+  # desde la red interna de Docker.
+  bgutil-provider:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    container_name: bgutil-provider
+    init: true
     restart: unless-stopped
