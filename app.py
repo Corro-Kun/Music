@@ -691,7 +691,7 @@ def index():
   <input id="q" placeholder="Canción, artista o enlace de YouTube" autocomplete="off" autofocus>
   <button id="searchBtn">Buscar</button>
 </div>
-<div class="hint">Escribe y pulsa Enter, o pega el enlace de un video. Los MP3 se guardan en <b>__MUSIC_LABEL__</b>.</div>
+<div class="hint">Escribe y pulsa Enter, o pega el enlace de un video. Los MP3 se guardan en el reproductor.</div>
 <div id="results"></div>
 <script>
 const input = document.getElementById('q');
