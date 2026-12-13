@@ -36,6 +36,23 @@ Esto solo afecta a las descargas nuevas. Para reducir también los MP3 que ya
 tienes, usa el script opcional `scripts/compress-mp3.sh` (ver instrucciones en
 el propio script).
 
+## Canciones ya descargadas
+
+Si un resultado ya está en la biblioteca, la web muestra **Ya descargado** y el
+botón queda bloqueado. La comprobación se hace de dos formas:
+
+1. **Índice por ID de video:** la app guarda qué video corresponde a cada archivo
+   en `.musicdl-index.json`, dentro de la carpeta de música (oculto y no servido
+   por HTTP). Así reconoce descargas hechas por la propia app incluso tras
+   reiniciar.
+2. **Título y duración:** para archivos antiguos o copiados a mano, compara el
+   título normalizado y una duración parecida (±5 s). Así no bloquea versiones
+   distintas con el mismo nombre.
+
+La API también lo comprueba: `POST /api/download/<id>` no vuelve a descargar si
+el archivo ya existe. Si borras el MP3 de la biblioteca, el botón se habilita de
+nuevo.
+
 ## Uso local (sin Docker)
 
 Necesitas Python 3.10+ y `ffmpeg` instalado.

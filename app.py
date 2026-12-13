@@ -5,13 +5,14 @@ import shutil
 import socket
 import tempfile
 import threading
+import unicodedata
 import urllib.request
 from html import escape
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from yt_dlp import YoutubeDL
 from yt_dlp.version import __version__ as YTDLP_VERSION
@@ -49,6 +50,9 @@ app.mount("/files", StaticFiles(directory=MUSIC_DIR), name="files")
 @app.middleware("http")
 async def no_cache(request, call_next):
     """Evita que CloudFront/nginx cacheen la API y el HTML viejo."""
+    if request.url.path.startswith("/files/") and "/." in request.url.path:
+        # No exponer archivos ocultos, como el índice de descargas.
+        return JSONResponse({"detail": "Not found"}, status_code=404)
     response = await call_next(request)
     if request.url.path == "/" or request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
@@ -68,8 +72,128 @@ BASE_YDL_OPTS = {
     "socket_timeout": 30,
     "windowsfilenames": True,
     "continuedl": True,
+    # yt-dlp prueba formatos HLS creando archivos temporales en el cwd.
+    # El contenedor corre sin permiso de escritura en /app; usa /tmp.
+    "paths": {"temp": tempfile.gettempdir()},
 }
 COOKIE_COPY_PREFIX = "musicdl-cookies-"
+
+# Índice persistente video_id -> archivo. Permite bloquear descargas repetidas
+# incluso después de reiniciar el contenedor. Vive en la biblioteca porque es
+# el único volumen persistente, pero empieza por punto y no se sirve por HTTP.
+INDEX_FILE = MUSIC_DIR / ".musicdl-index.json"
+index_lock = threading.Lock()
+
+
+def _load_download_index() -> dict[str, dict]:
+    try:
+        raw = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    result: dict[str, dict] = {}
+    if not isinstance(raw, dict):
+        return result
+    for vid, item in raw.items():
+        if not isinstance(vid, str) or not VIDEO_ID_RE.fullmatch(vid):
+            continue
+        if not isinstance(item, dict):
+            continue
+        relative = item.get("file")
+        if not isinstance(relative, str) or not relative:
+            continue
+        if not (MUSIC_DIR / relative).is_file():
+            continue
+        result[vid] = item
+    return result
+
+
+download_index = _load_download_index()
+
+
+def _save_index_locked() -> None:
+    tmp = INDEX_FILE.with_suffix(".tmp")
+    try:
+        tmp.write_text(
+            json.dumps(download_index, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
+        )
+        os.replace(tmp, INDEX_FILE)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _remember_download(vid: str, relative: str, title: str = "") -> None:
+    if not relative:
+        return
+    with index_lock:
+        download_index[vid] = {"file": relative, "title": title}
+        _save_index_locked()
+
+
+def _indexed_download(vid: str) -> str | None:
+    with index_lock:
+        item = download_index.get(vid)
+    if not item:
+        return None
+    relative = item.get("file") or ""
+    if relative and (MUSIC_DIR / relative).is_file():
+        return relative
+    return None
+
+
+def _normalize_title(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text or "")
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", text.casefold()).split())
+
+
+def _mp3_duration(path: Path) -> float | None:
+    try:
+        from mutagen.mp3 import MP3
+
+        return MP3(path).info.length
+    except Exception:  # noqa: BLE001 - el chequeo no debe romper la búsqueda
+        return None
+
+
+def _library_mp3s() -> list[Path]:
+    try:
+        return [
+            p for p in MUSIC_DIR.rglob("*") if p.is_file() and p.suffix.lower() == ".mp3"
+        ]
+    except OSError:
+        return []
+
+
+def _find_existing(
+    title: str, duration=None, candidates: list[Path] | None = None
+) -> str | None:
+    """Busca un MP3 con el mismo título (y duración parecida) en la biblioteca."""
+    target = _normalize_title(title)
+    if not target:
+        return None
+    for path in candidates if candidates is not None else _library_mp3s():
+        if _normalize_title(path.stem) != target:
+            continue
+        if duration is not None:
+            existing = _mp3_duration(path)
+            try:
+                if existing is not None and abs(existing - float(duration)) > 5:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        try:
+            return path.relative_to(MUSIC_DIR).as_posix()
+        except ValueError:
+            return path.name
+    return None
+
+
+def _download_url(relative: str) -> str:
+    return f"/files/{quote(relative)}" if relative else ""
 
 
 def _find_cookie_file() -> Path | None:
@@ -367,8 +491,28 @@ def _download_worker(vid: str):
     }
 
     try:
+        url = f"https://www.youtube.com/watch?v={vid}"
         with YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"https://www.youtube.com/watch?v={vid}", download=True)
+            # Primero metadatos: si la canción ya está en la biblioteca,
+            # no se vuelve a descargar aunque se llame a la API directamente.
+            probe = ydl.extract_info(url, download=False) or {}
+            probe_title = probe.get("title") or ""
+            existing = _find_existing(probe_title, probe.get("duration"))
+            if existing:
+                _remember_download(vid, existing, probe_title)
+                _set_status(
+                    vid,
+                    state="done",
+                    status="Ya estaba descargado ✅",
+                    progress=100.0,
+                    title=probe_title or vid,
+                    file=str(MUSIC_DIR / existing),
+                    relative=existing,
+                    url=_download_url(existing),
+                    downloaded=True,
+                )
+                return
+            info = ydl.extract_info(url, download=True)
 
         requested = (info or {}).get("requested_downloads") or []
         final_file = requested[0].get("filepath") if requested else None
@@ -381,6 +525,7 @@ def _download_worker(vid: str):
                 relative = Path(final_file).relative_to(MUSIC_DIR).as_posix()
             except ValueError:
                 relative = Path(final_file).name
+            _remember_download(vid, relative, title)
 
         _set_status(
             vid,
@@ -426,18 +571,26 @@ def search(q: str = Query(..., min_length=1, max_length=300)):
         _discard_cookie_copy(opts)
 
     results = []
+    library = _library_mp3s()
     for entry in entries:
         if not entry or not entry.get("id"):
             continue
         if entry.get("live_status") in {"is_live", "is_upcoming"}:
             continue
+        title = entry.get("title") or "Sin título"
+        existing = _indexed_download(entry["id"]) or _find_existing(
+            title, entry.get("duration"), library
+        )
         results.append(
             {
                 "id": entry["id"],
-                "title": entry.get("title") or "Sin título",
+                "title": title,
                 "channel": entry.get("channel") or entry.get("uploader") or "",
                 "duration": _format_duration(entry.get("duration")),
                 "thumb": f"https://i.ytimg.com/vi/{entry['id']}/mqdefault.jpg",
+                "downloaded": bool(existing),
+                "file": existing or "",
+                "url": _download_url(existing or ""),
             }
         )
     return results
@@ -447,6 +600,16 @@ def search(q: str = Query(..., min_length=1, max_length=300)):
 def start(vid: str):
     if not VIDEO_ID_RE.fullmatch(vid):
         raise HTTPException(status_code=400, detail="ID de video inválido")
+
+    existing = _indexed_download(vid)
+    if existing:
+        return {
+            "ok": True,
+            "already": True,
+            "downloaded": True,
+            "file": str(MUSIC_DIR / existing),
+            "url": _download_url(existing),
+        }
 
     with status_lock:
         current = status.get(vid)
@@ -503,6 +666,7 @@ def index():
   button{padding:.7rem 1rem;border-radius:10px;border:0;background:#2563eb;color:#fff;font-weight:600;font-size:.95rem;cursor:pointer;white-space:nowrap}
   button:hover:not(:disabled){background:#3b82f6}
   button:disabled{opacity:.65;cursor:default}
+  button.done{background:#166534;color:#dcfce7;opacity:1;cursor:default}
   .hint{margin:.6rem 0 1.6rem;color:#8b93a7;font-size:.85rem}
   .row{display:flex;gap:.9rem;align-items:center;padding:.7rem;border:1px solid #222735;border-radius:12px;margin:.7rem 0;background:#141821}
   .row img{width:128px;height:72px;object-fit:cover;border-radius:8px;background:#222735;flex:none}
@@ -580,6 +744,25 @@ function showMessage(text) {
   resultsEl.append(p);
 }
 
+function markDownloaded(btn, st, file, url) {
+  btn.textContent = 'Ya descargado';
+  btn.disabled = true;
+  btn.classList.add('done');
+  st.className = 'status ok';
+  st.replaceChildren();
+  const line = document.createElement('span');
+  line.textContent = file ? ('En biblioteca: ' + file) : 'Ya está en tu biblioteca';
+  st.append(line);
+  if (url) {
+    const link = document.createElement('a');
+    link.href = api(url);
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = 'Abrir MP3';
+    st.append(link);
+  }
+}
+
 function render(list) {
   resultsEl.replaceChildren();
   if (!list.length) {
@@ -609,8 +792,12 @@ function render(list) {
     meta.append(title, sub, st);
 
     const btn = document.createElement('button');
-    btn.textContent = 'Descargar';
-    btn.addEventListener('click', () => download(v.id, btn, st));
+    if (v.downloaded) {
+      markDownloaded(btn, st, v.file, v.url);
+    } else {
+      btn.textContent = 'Descargar';
+      btn.addEventListener('click', () => download(v.id, btn, st));
+    }
 
     row.append(img, meta, btn);
     resultsEl.append(row);
@@ -640,6 +827,7 @@ async function search() {
 
 async function download(id, btn, st) {
   btn.disabled = true;
+  btn.classList.remove('done');
   btn.textContent = 'Descargando…';
   st.className = 'status working';
   st.textContent = 'Iniciando…';
@@ -647,6 +835,10 @@ async function download(id, btn, st) {
     const res = await fetch(api('api/download/' + encodeURIComponent(id)), { method: 'POST' });
     const body = await readJson(res);
     if (!res.ok) throw new Error(body.detail || ('HTTP ' + res.status));
+    if (body.downloaded) {
+      markDownloaded(btn, st, body.file, body.url);
+      return;
+    }
     poll(id, btn, st);
   } catch (err) {
     btn.disabled = false;
@@ -665,7 +857,9 @@ async function poll(id, btn, st, failures = 0) {
       st.className = 'status ok';
       st.replaceChildren();
       const line = document.createElement('span');
-      line.textContent = s.relative ? ('Guardado en: ' + s.relative) : (s.status || 'Listo');
+      line.textContent = s.downloaded
+        ? ('Ya estaba en tu biblioteca: ' + (s.relative || s.file || ''))
+        : (s.relative ? ('Guardado en: ' + s.relative) : (s.status || 'Listo'));
       st.append(line);
       if (s.url) {
         const link = document.createElement('a');
@@ -677,6 +871,7 @@ async function poll(id, btn, st, failures = 0) {
       }
       btn.textContent = 'Descargado ✅';
       btn.disabled = true;
+      btn.classList.add('done');
       return;
     }
     if (s.state === 'error') {
