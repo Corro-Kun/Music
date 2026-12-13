@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import tempfile
 import threading
 import urllib.request
@@ -115,6 +116,23 @@ def _pot_reachable() -> bool | None:
         return False
 
 
+def _proxy_reachable() -> bool | None:
+    """Comprueba que el proxy (tablet/Tailscale) acepta conexiones TCP."""
+    if not PROXY_URL:
+        return None
+    raw = PROXY_URL if "://" in PROXY_URL else f"http://{PROXY_URL}"
+    parsed = urlparse(raw)
+    host = parsed.hostname
+    if not host:
+        return False
+    default_port = 1080 if parsed.scheme.startswith("socks") else 8080
+    try:
+        with socket.create_connection((host, parsed.port or default_port), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
 def _runtime_opts(copy_cookies: bool = True) -> dict:
     """Cookies/proxy se comprueban en cada petición para detectar archivos nuevos."""
     opts = {}
@@ -175,6 +193,21 @@ BOT_MARKERS = (
     "use --cookies",
 )
 
+PROXY_FAIL_MARKERS = (
+    "sockshttpsconnection",
+    "socksconnection",
+    "proxyerror",
+    "connection refused",
+    "connection reset",
+    "failed to establish a new connection",
+    "timed out",
+    "timeout",
+    "unable to connect",
+    "could not connect",
+    "network is unreachable",
+    "name or service not known",
+)
+
 
 def _friendly_error(message: str) -> str:
     lower = message.lower()
@@ -190,6 +223,14 @@ def _friendly_error(message: str) -> str:
             "Revisa /api/health: si cookies_auth y pot_reachable son true, "
             "la IP está marcada y necesitas PROXY_URL con un proxy "
             "residencial/móvil; recrea el contenedor después de configurarlo."
+        )
+    if ("proxy" in lower or PROXY_URL) and any(
+        marker in lower for marker in PROXY_FAIL_MARKERS
+    ):
+        return (
+            "No se pudo conectar al proxy residencial (tablet/Tailscale). "
+            "Comprueba que la tablet esté encendida, con Tailscale activo y "
+            "el proxy (microsocks) corriendo. Revisa proxy_reachable en /api/health."
         )
     if "cookiefile" in lower and ("does not exist" in lower or "no such file" in lower):
         return "El archivo de cookies no existe. Revisa COOKIES_FILE y el volumen /cookies."
@@ -424,6 +465,7 @@ def health():
         "cookies_loaded": "cookiefile" in runtime,
         "cookies_auth": {"SID", "SAPISID", "LOGIN_INFO"}.issubset(names),
         "proxy": bool(runtime.get("proxy")),
+        "proxy_reachable": _proxy_reachable(),
         "pot_provider": bool(POT_PROVIDER_URL),
         "pot_reachable": _pot_reachable(),
         "player_clients": YTDLP_PLAYER_CLIENTS or "default",

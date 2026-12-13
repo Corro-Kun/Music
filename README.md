@@ -41,50 +41,98 @@ La app queda en <http://localhost:8000>. Por defecto guarda en `./music`; puedes
 Ocurre cuando la app corre en un VPS/servidor (AWS, CloudFront, etc.): YouTube
 bloquea las IP de datacenter. En local normalmente no pasa.
 
-### Solución permanente: IP residencial con Cloudflare Tunnel
+### Solución estable: que la descarga salga por tu casa
 
 Las cookies y los PO tokens ayudan, pero **no cambian la IP**. YouTube puede
-volver a marcar la IP de AWS en cualquier momento, como ya pasó. La única
-solución estable es que la descarga salga desde tu conexión de casa.
+volver a marcar la IP de AWS en cualquier momento. La solución estable es que
+yt-dlp salga a YouTube por tu conexión de casa.
+
+#### Opción A: tablet/celular como proxy residencial (recomendado si mantienes AWS)
+
+La app sigue en AWS y guarda los MP3 allí, pero yt-dlp sale por la IP de tu casa.
+La tablet **solo hace de proxy**: no ejecuta yt-dlp ni ffmpeg.
+
+En la tablet (Wi-Fi, enchufada, 24/7):
+
+1. Instala Tailscale y únete a tu tailnet. Anota su IP `100.x.y.z`.
+2. Instala Termux (F-Droid) y ejecuta:
+
+```bash
+pkg update && pkg install microsocks termux-api
+termux-wake-lock
+microsocks -i 0.0.0.0 -p 1080
+```
+
+3. Desactiva la optimización de batería para Tailscale y Termux.
+4. Instala Termux:Boot y copia `scripts/termux-proxy.sh` a
+   `~/.termux/boot/start-proxy.sh`; dale permisos con `chmod +x`.
+5. En Tailscale activa "Always-on VPN" para que reconecte tras reiniciar.
+
+El script `scripts/termux-proxy.sh` reinicia microsocks si se cae.
+
+En AWS:
+
+1. Instala Tailscale en el host y únete al mismo tailnet.
+2. Comprueba que AWS llega al proxy:
+
+```bash
+curl --socks5-hostname 100.x.y.z:1080 https://api.ipify.org
+```
+
+Debe devolver la IP pública de tu casa.
+
+3. Añade el proxy a `.env`:
+
+```env
+PROXY_URL=socks5://100.x.y.z:1080
+```
+
+4. Recrea el contenedor:
+
+```bash
+docker compose up -d --force-recreate musicdl
+```
+
+5. Verifica:
+
+```bash
+curl -s https://tudominio.com/api/health
+```
+
+Debe mostrar `"proxy": true` y `"proxy_reachable": true`.
+
+**Seguridad:** microsocks no tiene autenticación. Usa ACLs de Tailscale para que
+solo el nodo de AWS pueda llegar al puerto `1080` de la tablet y no abras ese
+puerto en el router. Si Termux te deja, cambia `-i 0.0.0.0` por la IP
+`100.x.y.z` de la tablet.
+
+Si el contenedor de la app no llega a `100.x.y.z`, instala Tailscale en el host
+y comprueba la ruta; como alternativa, usa `network_mode: host` en `musicdl`.
+
+#### Opción B: Cloudflare Tunnel (si no quieres mantener AWS)
 
 Si la app corre en tu equipo local (el mismo que tiene tu carpeta de música y
-Navidrome), expónla con Cloudflare Tunnel:
+Navidrome), puedes exponerla con Cloudflare Tunnel:
 
 1. Deja la app local corriendo en `http://localhost:8081`.
 2. En Cloudflare Zero Trust → Networks → Tunnels, abre tu túnel y añade un
-   **Public Hostname**:
-   - Subdomain: `music` (o el que prefieras)
-   - Domain: tu dominio
-   - Service: `HTTP`
-   - URL: `IP_DE_TU_EQUIPO:8081` (por ejemplo `192.168.1.50:8081`)
-3. Guarda y prueba:
-
-```bash
-curl -s https://music.tudominio.com/api/health
-```
-
+   **Public Hostname** con Service `HTTP` y URL `IP_DE_TU_EQUIPO:8081`.
+3. Guarda y prueba `https://music.tudominio.com/api/health`.
 4. Usa esa URL en lugar de la de AWS. Los MP3 se escriben directamente en tu
    biblioteca local y Navidrome los ve al instante.
 
-Para una prueba rápida sin configurar DNS:
+Ventajas: sin proxy, sin coste por GB y la biblioteca correcta. Requiere que el
+equipo esté encendido. Si expones la app a Internet, considera protegerla con
+Cloudflare Access.
 
-```bash
-docker run -d --name musicdl-tunnel --network host \
-  cloudflare/cloudflared:latest tunnel --no-autoupdate \
-  --url http://127.0.0.1:8081
-docker logs musicdl-tunnel 2>&1 | grep trycloudflare
-```
+### ¿Y YouTube Music?
 
-Ese túnel rápido es temporal. Para uso permanente usa el túnel con nombre.
+`music.youtube.com` usa el mismo backend de YouTube: yt-dlp sigue sujeto a los
+mismos bloqueos por IP, cookies y PO tokens. La app oficial con Premium descarga
+contenido DRM que no se puede convertir a MP3 para Navidrome. No es un atajo
+técnico; sirve para escuchar dentro de la app, no para llenar tu biblioteca.
 
-Ventajas: sin proxy, sin coste por GB, IP residencial y la biblioteca correcta.
-Requiere que el equipo esté encendido. Si expones la app a Internet, considera
-protegerla con Cloudflare Access.
-
-### Si tienes que quedarte en AWS
-
-Cookies y PO tokens son necesarios, pero no permanentes. Si la IP vuelve a
-quedar marcada, configura un proxy residencial.
+### Cookies y PO tokens (complementos)
 
 #### Solución 1: cookies (necesaria)
 
