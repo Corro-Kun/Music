@@ -23,6 +23,19 @@ MUSIC_PATH=/ruta/a/tu/musica docker compose up -d --build
 
 Los MP3 quedan organizados como `Música/<canal o artista>/<título>.mp3`, con el artista, el álbum (igual al título de la canción) y la carátula incrustados. Al terminar, la web muestra la ruta y un enlace **Abrir MP3**.
 
+El audio se codifica a **128 kbps** por defecto (≈ 1 MB por minuto), pensado
+para escuchar en el móvil y no gastar cuota de transferencia. Puedes cambiarlo
+en `.env`:
+
+```env
+# 96k = más pequeño, 128k = equilibrio, 192k = más calidad
+MP3_BITRATE=128k
+```
+
+Esto solo afecta a las descargas nuevas. Para reducir también los MP3 que ya
+tienes, usa el script opcional `scripts/compress-mp3.sh` (ver instrucciones en
+el propio script).
+
 ## Uso local (sin Docker)
 
 Necesitas Python 3.10+ y `ffmpeg` instalado.

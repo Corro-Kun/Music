@@ -26,6 +26,15 @@ PROXY_URL = os.environ.get("PROXY_URL", "").strip()
 POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "").strip()
 # Clientes de YouTube a probar, separados por coma (ej. "mweb,tv,web_safari").
 YTDLP_PLAYER_CLIENTS = os.environ.get("YTDLP_PLAYER_CLIENTS", "").strip()
+# Bitrate del MP3 final. 128k ≈ 1 MB por minuto; suficiente para música.
+_MP3_BITRATE_RAW = os.environ.get("MP3_BITRATE", "128k").strip().lower()
+MP3_BITRATE = (
+    _MP3_BITRATE_RAW
+    if re.fullmatch(r"\d{2,3}k?", _MP3_BITRATE_RAW)
+    else "128k"
+)
+if not MP3_BITRATE.endswith("k"):
+    MP3_BITRATE += "k"
 
 VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 YOUTUBE_HOSTS = {"youtube.com", "m.youtube.com", "music.youtube.com"}
@@ -349,7 +358,7 @@ def _download_worker(vid: str):
         "postprocessors": [
             # JPG es la carátula más compatible con reproductores y Navidrome.
             {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
-            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "0"},
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": MP3_BITRATE},
             {"key": "FFmpegMetadata"},
             {"key": "EmbedThumbnail"},
         ],
@@ -469,6 +478,7 @@ def health():
         "pot_provider": bool(POT_PROVIDER_URL),
         "pot_reachable": _pot_reachable(),
         "player_clients": YTDLP_PLAYER_CLIENTS or "default",
+        "mp3_bitrate": MP3_BITRATE,
         "yt_dlp_version": YTDLP_VERSION,
         "music_dir": str(MUSIC_DIR),
     }
