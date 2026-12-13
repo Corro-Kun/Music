@@ -41,7 +41,52 @@ La app queda en <http://localhost:8000>. Por defecto guarda en `./music`; puedes
 Ocurre cuando la app corre en un VPS/servidor (AWS, CloudFront, etc.): YouTube
 bloquea las IP de datacenter. En local normalmente no pasa.
 
-### Solución 1: cookies (recomendada)
+### Solución permanente: IP residencial con Cloudflare Tunnel
+
+Las cookies y los PO tokens ayudan, pero **no cambian la IP**. YouTube puede
+volver a marcar la IP de AWS en cualquier momento, como ya pasó. La única
+solución estable es que la descarga salga desde tu conexión de casa.
+
+Si la app corre en tu equipo local (el mismo que tiene tu carpeta de música y
+Navidrome), expónla con Cloudflare Tunnel:
+
+1. Deja la app local corriendo en `http://localhost:8081`.
+2. En Cloudflare Zero Trust → Networks → Tunnels, abre tu túnel y añade un
+   **Public Hostname**:
+   - Subdomain: `music` (o el que prefieras)
+   - Domain: tu dominio
+   - Service: `HTTP`
+   - URL: `IP_DE_TU_EQUIPO:8081` (por ejemplo `192.168.1.50:8081`)
+3. Guarda y prueba:
+
+```bash
+curl -s https://music.tudominio.com/api/health
+```
+
+4. Usa esa URL en lugar de la de AWS. Los MP3 se escriben directamente en tu
+   biblioteca local y Navidrome los ve al instante.
+
+Para una prueba rápida sin configurar DNS:
+
+```bash
+docker run -d --name musicdl-tunnel --network host \
+  cloudflare/cloudflared:latest tunnel --no-autoupdate \
+  --url http://127.0.0.1:8081
+docker logs musicdl-tunnel 2>&1 | grep trycloudflare
+```
+
+Ese túnel rápido es temporal. Para uso permanente usa el túnel con nombre.
+
+Ventajas: sin proxy, sin coste por GB, IP residencial y la biblioteca correcta.
+Requiere que el equipo esté encendido. Si expones la app a Internet, considera
+protegerla con Cloudflare Access.
+
+### Si tienes que quedarte en AWS
+
+Cookies y PO tokens son necesarios, pero no permanentes. Si la IP vuelve a
+quedar marcada, configura un proxy residencial.
+
+#### Solución 1: cookies (necesaria)
 
 1. Inicia sesión en YouTube y exporta las cookies de `youtube.com` en formato
    Netscape con una extensión como "Get cookies.txt LOCALLY".
@@ -61,7 +106,7 @@ curl -s https://tudominio.com/api/health
 Debe aparecer `"cookies_loaded": true` y `"cookies_auth": true`. Si sigue
 fallando, vuelve a exportar las cookies: suelen caducar.
 
-### Solución 2: proveedor de PO tokens (incluido)
+#### Solución 2: proveedor de PO tokens (incluido)
 
 YouTube también exige un **PO token** en las IP de datacenter. El
 `docker-compose.yml` ya levanta `bgutil-provider`, que genera esos tokens, y la
@@ -89,7 +134,7 @@ YTDLP_PLAYER_CLIENTS=default,-web_embedded
 Recrea con `docker compose up -d --force-recreate`. El health mostrará el valor
 en `"player_clients"`.
 
-### Solución 3: proxy residencial
+#### Solución 3: proxy residencial
 
 Si las cookies y los PO tokens no bastan (IP muy marcada), define un proxy
 residencial/móvil en `.env`:
